@@ -1,19 +1,76 @@
 """PY-F1Q: панель над kino.db (films, views, festival_shows)."""
 import sqlite3
+from enum import Enum
 from pathlib import Path
 
 import pandas as pd
 import plotly.express as px
 import streamlit as st
+from google import genai
+from pydantic import BaseModel, Field
 
 DB = Path(__file__).parent / "kino.db"
 KOD = "PY-F1Q"
 VSI = "Усі кінотеатри"
 ROK_SLICE = 1990
+MODEL = "gemini-3.5-flash-lite"
 
 st.set_page_config(page_title=f"{KOD} · Кіно", layout="wide")
 
 
+# ---------- AI-частина: схема відповіді ----------
+class Tonalnist(str, Enum):
+    POZYTYVNYI = "позитивний"
+    NEITRALNYI = "нейтральний"
+    NEHATYVNYI = "негативний"
+
+
+class MoyaAnaliz(BaseModel):
+    pidstava: str = Field(description="дослівна цитата з відгуку, на якій ґрунтується висновок")
+    tonalnist: Tonalnist
+    skarga: str | None = Field(
+        default=None,
+        description="на що саме скаржиться автор відгуку; null, якщо скарги немає",
+    )
+    zgadani_osoby: list[str] = Field(
+        description="імена акторів або режисерів, названих у відгуку; порожній список, якщо жодного не названо",
+    )
+    vpevnenist: float = Field(
+        ge=0.0, le=1.0,
+        description="впевненість у визначеній тональності, число від 0.0 до 1.0",
+    )
+
+
+SYSTEM = """Ти аналітик відгуків про фільми. Працюєш українською.
+Спирайся тільки на текст відгуку. Якщо оцінки в тексті немає — поверни null.
+Жодних пояснень поза полями схеми."""
+
+
+@st.cache_resource  # клієнт — ресурс, а не дані
+def klijent():
+    return genai.Client(api_key=st.secrets["GEMINI_API_KEY"])
+
+
+def analiz_moya(text: str) -> MoyaAnaliz | None:
+    """Повертає розібраний об'єкт або None — але ніколи не кидає виняток."""
+    try:
+        resp = klijent().models.generate_content(
+            model=MODEL,
+            contents=f"Відгук про фільм:\n{text}",
+            config={
+                "system_instruction": SYSTEM,
+                "response_mime_type": "application/json",
+                "response_schema": MoyaAnaliz,
+                "temperature": 0.0,
+                "max_output_tokens": 400,
+            },
+        )
+        return resp.parsed
+    except Exception:
+        return None
+
+
+# ---------- База даних ----------
 @st.cache_resource
 def zyednannya() -> sqlite3.Connection:
     conn = sqlite3.connect(DB, check_same_thread=False)
@@ -97,7 +154,9 @@ c1, c2 = st.columns(2)
 c1.metric("Рядків у festival_shows (поточний вибір)", int(df["pokaziv"].sum()))
 c2.metric("Фільмів у вибірці", len(df))
 
-tab_dani, tab_grafiky, tab_forma = st.tabs(["Дані", "Графіки", "Додати показ"])
+tab_dani, tab_grafiky, tab_forma, tab_analiz = st.tabs(
+    ["Дані", "Графіки", "Додати показ", "Аналіз відгуку"]
+)
 
 with tab_dani:
     if df.empty:
@@ -154,3 +213,32 @@ with tab_forma:
                 )
                 st.cache_data.clear()
                 st.rerun()
+
+with tab_analiz:
+    st.subheader("Аналіз відгуку про фільм")
+
+    with st.form("vidhuk"):
+        vidhuk_text = st.text_area("Ваш відгук про фільм", max_chars=2000)
+        nadislano_vidhuk = st.form_submit_button("Розібрати")
+
+    if nadislano_vidhuk and vidhuk_text.strip():
+        with st.spinner("Модель читає відгук…"):
+            r = analiz_moya(vidhuk_text)
+
+        if r is None:
+            st.warning(
+                "Не вдалося розібрати відгук: AI-частина зараз недоступна "
+                "(ключ, квота або з'єднання). Решта застосунку працює."
+            )
+        else:
+            k1, k2 = st.columns(2)
+            k1.metric("Тональність", r.tonalnist.value)
+            k2.metric("Впевненість", f"{r.vpevnenist:.1f}")
+            st.write("**Підстава (цитата з відгуку):**", r.pidstava)
+            st.write("**Скарга:**", r.skarga or "— (скарги немає)")
+            st.write(
+                "**Згадані особи:**",
+                ", ".join(r.zgadani_osoby) if r.zgadani_osoby else "— (не названо)",
+            )
+    elif nadislano_vidhuk:
+        st.info("Введіть текст відгуку.")
